@@ -7,6 +7,9 @@ extends SceneTree
 ## 4. Rhythm 0x7C decoding (val % 100 / val / 100) + ZERO silent fallback on missing SR11
 ## 5. HyScript VM extended opcodes 0x76..0x98 + explicit unknown opcode tracking
 ## 6. Corrupt save slot rejected cleanly (bool(parsed.get("ok", false)))
+## 7. Generic TPF0 DFM form loader (HyDfmLoader) parsing all 19 SR.exe forms & THyRGB* rects
+## 8. Sreffect exact rain particle loop (HyRainEffect) 2-layer additive 0x202020 & (tier*64+64)/5
+## 9. TEndingUnit data-driven timeline (HyEndingTimeline) 6060+32 ticks, scroll_y, bg_alpha, 256/480 particles
 
 var _failures: int = 0
 
@@ -117,7 +120,38 @@ func _init() -> void:
 	_assert(vm.stack.size() == 3 and vm.stack[0] == 7 and vm.stack[1] == 150 and vm.stack[2] == 3, "0x77/0x92/0x94 stack pushes exact [7, 150, 3]")
 	_assert(vm.unimplemented_opcodes.has(0xFF), "Unknown opcode 0xFF explicitly tracked")
 
-	# 4. Live Symphonic Rain asset tests (when KOGADO_SR_DIR is set)
+	# 4. Sreffect Exact Rain Particle Loop (HyRainEffect)
+	var expected_counts := [12, 25, 38, 51, 64]
+	for t in range(5):
+		_assert(HyRainEffect.get_drop_count(t) == expected_counts[t], "HyRainEffect tier %d drop count == %d" % [t, expected_counts[t]])
+	var rain := HyRainEffect.new(0x12345678)
+	var x0_before := rain.x[0]
+	var changed_1 := rain.advance_ticks(1)
+	_assert(not changed_1 and rain.x[0] == x0_before, "HyRainEffect does not re-randomize on tick 1")
+	var changed_2 := rain.advance_ticks(1)
+	_assert(changed_2, "HyRainEffect re-randomizes on tick 2 (exact FUN_0042c57c case 1)")
+	var rain_surf := UrgalSurface.new()
+	rain_surf.create(640, 480, Color(0, 0, 0, 1))
+	rain.render_layer(rain_surf, 2, false)
+	var drop_px := rain.x[0]
+	var drop_py := clampi(maxi(0, rain.y[0]), 0, 479)
+	var c_after := rain_surf.image.get_pixel(drop_px, drop_py)
+	_assert(absi(int(round(c_after.r * 255.0)) - 32) <= 1 and absi(int(round(c_after.g * 255.0)) - 32) <= 1, "HyRainEffect adds exact +0x20 (+32) per channel")
+
+	# 5. TEndingUnit Data-Driven Timeline (HyEndingTimeline)
+	var ed := HyEndingTimeline.new(0x454E4431)
+	_assert(ed.step_index == HyEndingTimeline.STEP_CREDITS_ROLL and ed.get_scroll_y() == 0 and ed.get_bg_alpha() == 128, "HyEndingTimeline starts at Step 1, scroll_y=0, bg_alpha=128")
+	ed.advance_ticks(3000)
+	_assert(ed.get_scroll_y() == 4560 and ed.get_bg_alpha() == 128, "HyEndingTimeline tick 3000 -> scroll_y=4560, bg_alpha=128")
+	ed.advance_ticks(2620) # tick 5620 -> scroll_y = 5620 * 9120 / 6000 = 8542 (in fade range 8512..8640)
+	var sy_fade := ed.get_scroll_y()
+	_assert(sy_fade > 8512 and sy_fade < 8640 and ed.get_bg_alpha() == (8640 - sy_fade), "HyEndingTimeline linear bg_alpha fade in [0x2140..0x21C0]")
+	ed.advance_ticks(441) # crosses STEP1_END_TICK (6060) -> Step 2 (closing hold)
+	_assert(ed.step_index == HyEndingTimeline.STEP_CLOSING_HOLD and ed.get_scroll_y() == 9120 and ed.get_bg_alpha() == 0, "HyEndingTimeline transitions to Step 2 after 6060 ticks with scroll_y=9120, bg_alpha=0")
+	ed.advance_ticks(32)
+	_assert(ed.is_finished and ed.step_index == HyEndingTimeline.STEP_DONE, "HyEndingTimeline finishes after Step 2 (32 ticks)")
+
+	# 6. Live Symphonic Rain asset tests (when KOGADO_SR_DIR is set)
 	if not sr_dir.is_empty() and DirAccess.dir_exists_absolute(sr_dir):
 		var player := KogadoHyMainPlayer.new()
 		root.add_child(player)
@@ -129,6 +163,18 @@ func _init() -> void:
 		var t01 := player.engine.scene_table.resolve("t01")
 		_assert(String(a01.get("script_file", "")) == "scr0001" and int(a01.get("start_pc", 0)) == 0x16, "Scene 'a01' -> scr0001 @ 0x16")
 		_assert(String(t01.get("script_file", "")) == "scr0109" and int(t01.get("start_pc", 0)) == 0x16, "Scene 't01' -> scr0109 @ 0x16")
+
+		# Generic TPF0 DFM Form Loader against real SR.exe
+		_assert(player.engine.dfm_forms.size() == 19, "HyDfmLoader parsed all 19 TPF0 forms from SR.exe (got %d)" % player.engine.dfm_forms.size())
+		var title_rects := player.engine.get_dfm_component_rects("TTitleMenu")
+		_assert(title_rects.size() >= 15, "TTitleMenu DFM extracted %d named components" % title_rects.size())
+		var has_hy_btn := false
+		for comp_v in title_rects.values():
+			if String(comp_v.get("class", "")) == "THyRGBBtn":
+				has_hy_btn = true
+				break
+		_assert(has_hy_btn, "TTitleMenu DFM contains generic THyRGBBtn components")
+		_assert(player.engine.dfm_forms.has("TSaveMenu") and player.engine.dfm_forms.has("TConfigMenu") and player.engine.dfm_forms.has("TEndingUnit"), "DFM forms include TSaveMenu, TConfigMenu, TEndingUnit")
 
 		# Da Capo vs Al Fine gating
 		player.system_data.reset()
