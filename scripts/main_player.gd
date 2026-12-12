@@ -140,8 +140,7 @@ func boot_game(sr_dir: String) -> Error:
 	var err := engine.boot(sr_dir)
 	if err != OK:
 		return err
-	audio_mgr.codec = engine.codec
-	audio_mgr.vfs = vfs
+	audio_mgr.configure(engine.codec, vfs, engine.profile)
 	if not config_state.load_from_sandbox(saves):
 		config_state.load_from_sr_ini(sr_dir + "/SR.ini")
 	system_data.load_from_sandbox(engine.codec, saves)
@@ -187,6 +186,12 @@ func _connect_vm_signals() -> void:
 		engine.vm.map_triggered.connect(_on_vm_map)
 	if not engine.vm.ending_triggered.is_connected(_on_vm_ending):
 		engine.vm.ending_triggered.connect(_on_vm_ending)
+	if not engine.vm.movie_triggered.is_connected(_on_vm_movie):
+		engine.vm.movie_triggered.connect(_on_vm_movie)
+	if not engine.vm.title_return_requested.is_connected(_on_vm_return_title):
+		engine.vm.title_return_requested.connect(_on_vm_return_title)
+	if not engine.vm.bgm_unlocked.is_connected(_on_vm_bgm_unlocked):
+		engine.vm.bgm_unlocked.connect(_on_vm_bgm_unlocked)
 
 
 func stop_opening_mpeg() -> void:
@@ -282,13 +287,28 @@ func enter_title() -> void:
 	surface_renderer.render_title_screen(title_hovered, title_pressed, title_modal)
 
 
-func start_new_game(script_name: String = "scr0001") -> bool:
-	if vfs == null or not vfs.exists("Script/" + script_name):
+func start_side(side_id: String) -> bool:
+	if engine.profile != null:
+		if not engine.profile.is_side_unlocked(side_id, system_data.sys_global_flags):
+			push_warning("[HyPlayer] Side '%s' is locked (requires SRSys.sav global flag)" % side_id)
+			return false
+		var alias := engine.profile.get_side_entry_scene(side_id)
+		if alias.is_empty():
+			push_error("[HyPlayer] Unknown side_id '%s' in HyTitleProfile" % side_id)
+			return false
+		return start_new_game(alias)
+	return start_new_game("")
+
+
+func start_new_game(scene_or_script: String = "") -> bool:
+	var target := scene_or_script.strip_edges()
+	if target.is_empty() and engine.profile != null:
+		target = engine.profile.get_default_entry_scene()
+	var loaded := engine.load_scene(target)
+	if loaded.is_empty():
+		push_error("[HyPlayer] Failed to resolve/load scene '%s'" % target)
 		return false
-	var raw := vfs.read_bytes("Script/" + script_name)
-	if not engine.vm.load_script(raw):
-		return false
-	avg_current_script = script_name
+	avg_current_script = String(loaded.get("script_file", target))
 	app_state = AppState.AVG
 	avg_mes_visible = true
 	avg_menu_open = false
@@ -395,7 +415,7 @@ func refresh_save_slots_meta() -> void:
 		if saves.has_file(fname):
 			var raw := saves.read_bytes(fname)
 			var parsed := HySaveFormat.parse_slot(engine.codec, raw)
-			if not parsed.is_empty():
+			if bool(parsed.get("ok", false)):
 				parsed["exists"] = true
 				save_slots_meta.append(parsed)
 				continue
@@ -718,8 +738,9 @@ func handle_logical_click(logical_pos: Vector2i, button: int = MOUSE_BUTTON_LEFT
 					return "open_exit"
 		elif title_modal == "side":
 			if hit == "dacapo" or hit == "alfine":
-				start_new_game("scr0001")
-				return "start_" + hit
+				if start_side(hit):
+					return "start_" + hit
+				return "locked_" + hit
 		elif title_modal == "exit":
 			if hit == "no":
 				title_modal = ""
@@ -1057,7 +1078,8 @@ func _handle_key(keycode: int) -> void:
 				title_hovered = "dacapo"
 				surface_renderer.render_title_screen(title_hovered, "", title_modal)
 			elif title_modal == "side":
-				start_new_game("scr0001")
+				var chosen_side := title_hovered if (title_hovered == "dacapo" or title_hovered == "alfine") else "dacapo"
+				start_side(chosen_side)
 		elif keycode == KEY_ESCAPE and title_modal != "":
 			title_modal = ""
 			surface_renderer.render_title_screen(title_hovered, "", title_modal)
@@ -1214,11 +1236,16 @@ func _on_vm_audio(cmd: String, args: Array) -> void:
 		"BGM_PLAY":
 			if not args.is_empty():
 				var bgm_id := int(args[0])
-				var bgm_path := engine.game_dir + ("/BGM/Track%02d.bgm" % bgm_id)
+				var bgm_path := engine.profile.resolve_bgm_file_path(engine.game_dir, bgm_id) if engine.profile != null else (engine.game_dir + ("/BGM/Track%02d.bgm" % bgm_id))
 				audio_mgr.play_bgm_file_async(bgm_path, true)
 				system_data.unlock_bgm(bgm_id)
 		"BGM_STOP":
 			audio_mgr.stop_bgm()
+		"BGM_VOLUME":
+			if not args.is_empty() and audio_mgr.bgm_player != null:
+				var pct := clampf(float(args[0]) / 100.0, 0.0, 1.0)
+				var master := float(config_state.bgm_vol) / 100.0
+				audio_mgr.bgm_player.volume_db = linear_to_db(maxf(0.0001, pct * master))
 		"SE_ONCE":
 			if not args.is_empty():
 				audio_mgr.play_se_id(int(args[0]), false)
@@ -1242,14 +1269,19 @@ func _on_vm_audio(cmd: String, args: Array) -> void:
 
 
 func _on_vm_scene(script_name: String) -> void:
-	if not script_name.is_empty() and vfs.exists("Script/" + script_name):
-		start_new_game(script_name)
+	if script_name.is_empty():
+		push_error("[HyPlayer] VM requested empty scene name")
+		return
+	if not start_new_game(script_name):
+		push_error("[HyPlayer] VM requested scene '%s' could not be resolved in HySceneTable or Script/" % script_name)
 
 
-func _on_vm_rhythm(song_id: int) -> void:
-	var code := "SR%02d" % maxi(1, song_id)
-	if not FileAccess.file_exists(engine.game_dir + "/Song/" + code + "/Song.pak"):
-		code = "SR01"
+func _on_vm_rhythm(raw_song_param: int) -> void:
+	var decoded := engine.profile.decode_rhythm_trigger(raw_song_param) if engine.profile != null else {"song_code": "", "mode": 0}
+	var code := String(decoded.get("song_code", ""))
+	if code.is_empty() or not FileAccess.file_exists(engine.game_dir + "/Song/" + code + "/Song.pak"):
+		push_error("[HyPlayer] Missing rhythm song resource for VM param=%d (decoded='%s'); refusing silent fallback" % [raw_song_param, code])
+		return
 	start_musicu_session(code, true)
 
 
@@ -1261,8 +1293,38 @@ func _on_vm_ending(p_ending_id: int) -> void:
 	start_ending(p_ending_id, 31)
 
 
+func _on_vm_movie(movie_id: int) -> void:
+	if movie_id == 0:
+		start_opening()
+	else:
+		push_warning("[HyPlayer] Unmapped movie_id=%d requested by VM 0x7A" % movie_id)
+
+
+func _on_vm_return_title() -> void:
+	enter_title()
+
+
+func _on_vm_bgm_unlocked(track_id: int) -> void:
+	if system_data.unlock_bgm(track_id):
+		system_data.save_to_sandbox(engine.codec, saves)
+
+
 func save_slot(slot_idx: int) -> Error:
-	var packed := HySaveFormat.build_slot(engine.codec, engine.vm.date_month, engine.vm.date_day, engine.vm.time_hour, engine.vm.time_minute, engine.vm.rain_level, engine.vm.script_id, engine.vm.pc)
+	var flags_dict := {}
+	for fi in range(mini(64, engine.vm.flags.size())):
+		if engine.vm.flags[fi] != 0:
+			flags_dict[fi] = engine.vm.flags[fi]
+	var extra := {
+		"script_checksum": engine.vm.script_checksum,
+		"scene_alias": engine.vm.current_scene_alias,
+		"bg_id": engine.vm.active_bg,
+		"chars": engine.vm.active_chars.duplicate(),
+		"bgm_volume_pct": engine.vm.bgm_volume_pct,
+		"line_idx": engine.vm.dialogue_log.size(),
+		"env_id": audio_mgr.last_env_id,
+		"se_id": audio_mgr.last_se_id,
+	}
+	var packed := HySaveFormat.build_slot(engine.codec, engine.vm.date_month, engine.vm.date_day, engine.vm.time_hour, engine.vm.time_minute, engine.vm.rain_intensity, engine.vm.script_id, engine.vm.pc, flags_dict, extra)
 	return saves.write_bytes_atomic("SR%02d.sav" % clampi(slot_idx, 0, 99), packed)
 
 
@@ -1272,12 +1334,13 @@ func load_slot(slot_idx: int) -> bool:
 		return false
 	var raw := saves.read_bytes(fname)
 	var parsed := HySaveFormat.parse_slot(engine.codec, raw)
-	if parsed.is_empty():
+	if not bool(parsed.get("ok", false)):
 		return false
-	var sid := maxi(1, int(parsed.get("script_id", 1)))
+	var sid := int(parsed.get("script_id", 0))
 	var script_name := "scr%04d" % sid
-	if not vfs.exists("Script/" + script_name):
-		script_name = "scr0001"
+	if sid <= 0 or not vfs.exists("Script/" + script_name):
+		push_error("[HyPlayer] Save slot %d references missing script '%s'; refusing silent fallback" % [slot_idx, script_name])
+		return false
 	if not start_new_game(script_name):
 		return false
 	engine.vm.date_month = int(parsed.get("month", engine.vm.date_month))
