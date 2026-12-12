@@ -1,0 +1,19 @@
+name: Kogado Hy Godot CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Asset-Free CI Guard
+        run: bash tools/asset_free_ci_guard.sh
+      - name: Build C++20 Native GDExtension
+        run: bash native/build_linux.sh
+      - name: Run C++20 Unit Tests
+        run: ./native/build/test_hy_codec

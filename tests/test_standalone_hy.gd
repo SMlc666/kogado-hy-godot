@@ -26,6 +26,18 @@ func _initialize() -> void:
 		assert(sh != null and not sh.code.is_empty(), "Shader missing: " + s)
 	print("[PASS] Standalone Sreffect shaders (rain, ripple, halo) verified")
 
+
+	# Verify HyAudioManager live ADP1 -> AudioStreamWAV & Key.pak keysound pool
+	var adp_bytes := FileAccess.get_file_as_bytes(sr_dir.rstrip("/") + "/Song/SR01/song.adp").slice(0, 16 + 44100)
+	var wav := player.audio_mgr.decode_adp1_to_wav(adp_bytes, true)
+	assert(wav != null and wav.mix_rate == 44100 and wav.stereo == true and wav.data.size() > 0, "ADP1->WAV failed")
+	var loaded_keys := player.audio_mgr.preload_keysounds_from_pak(sr_dir.rstrip("/") + "/Song/SR01/Key.pak", 32)
+	assert(loaded_keys == 32, "Expected 32 preloaded keysounds, got %d" % loaded_keys)
+	assert(player.save_slot(0) == OK and player.saves.has_file("SR00.sav"), "save_slot(0) failed")
+	assert(player.start_musicu_song("SR01") and player.musicu_ui.visible, "start_musicu_song failed")
+	player.musicu_ui.stop_song()
+	print("[PASS] Standalone HyAudioManager (ADP1->WAV, 32 keysounds), SaveSlot, MusicuStageUI verified")
+
 	player.queue_free()
 	print("[ALL PASS] Standalone kogado-hy-godot Live Verification!")
 	quit(0)
