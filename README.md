@@ -1,5 +1,7 @@
 # kogado-hy-godot — Kogado Studio Hy Engine / Symphonic Rain (Godot 4.7)
 
+后续开发迁至 [Urgal 单仓](https://github.com/SMlc666/urgal)。本仓保留历史；Kogado HY 的独立启动入口仍在 Urgal 中。
+
 工画堂（Kogado Studio）Hy 引擎（*Symphonic Rain / 交响乐之雨*）的独立清洁室 **Godot 4.7** 兼容性运行时，基于 **Urgal** 中间层核心契约与零依赖 **C++20 GDExtension** 构建。
 
 ## 核心特性
